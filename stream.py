@@ -72,6 +72,9 @@ class MagentaRTGenerator:
         self.system = magenta_system
         self.crossfade_chunks = 1  # Default to 1 chunk crossfade
         self.fade = AudioFade(chunk_size=1920, num_chunks=self.crossfade_chunks, stereo=True)
+        # Update chunk duration based on crossfade
+        # Each generate_chunk() produces 2 seconds, minus the crossfade portion that gets trimmed
+        self.chunk_duration = 2.0 - (self.fade.fade_size / 48000)
         self.state = None
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         
@@ -86,6 +89,7 @@ class MagentaRTGenerator:
         self.playback_speed = 1.0  # 1.0 = normal speed, 0.8 = 20% slower
         self.crossfade_chunks = 1  # Number of chunks for crossfade (1-5 recommended)
         self.mp3_bitrate = "320k"  # Default to high quality
+        self.max_ahead_seconds = 5.0  # Maximum seconds ahead of real-time to generate
         
         # Thread safety
         self.params_lock = threading.RLock()
@@ -94,6 +98,12 @@ class MagentaRTGenerator:
         self.audio_queue = queue.Queue(maxsize=20)  # Reduced from 50
         self.is_generating = False
         self.generation_thread = None
+        
+        # Track generation timing relative to real-time
+        self.stream_start_time = None  # When the stream actually started (first client)
+        self.total_audio_generated = 0.0  # Total seconds of audio generated
+        # Each generate_chunk() produces 2 seconds, minus the crossfade portion that gets trimmed
+        self.chunk_duration = 2.0 - (self.fade.fade_size / 48000)
         
         # Performance monitoring
         self.chunk_generation_times = []
@@ -107,7 +117,8 @@ class MagentaRTGenerator:
             "total_chunks_generated": 0,
             "dropped_chunks": 0,
             "jax_cache_clears": 0,
-            "audio_clipping_events": 0
+            "audio_clipping_events": 0,
+            "realtime_limited_pauses": 0
         }
         
         # Style embedding cache with limited size
@@ -152,6 +163,9 @@ class MagentaRTGenerator:
                 self.crossfade_chunks = max(1, min(5, int(crossfade_chunks)))  # Clamp between 1-5 chunks
                 # Recreate fade with new settings
                 self.fade = AudioFade(chunk_size=1920, num_chunks=self.crossfade_chunks, stereo=True)
+                # Update chunk duration
+                # Each generate_chunk() produces 2 seconds, minus the crossfade portion that gets trimmed
+                self.chunk_duration = 2.0 - (self.fade.fade_size / 48000)
     
     def get_style_embedding(self, force_wait: bool = False) -> np.ndarray:
         """Generate weighted style embedding from current prompts."""
@@ -242,14 +256,43 @@ class MagentaRTGenerator:
         # Check if we're keeping up with real-time
         self.performance_stats["is_realtime"] = avg_time < self.target_chunk_time
     
+    def get_seconds_ahead_of_realtime(self) -> float:
+        """Calculate how many seconds ahead of real-time we are."""
+        if self.stream_start_time is None:
+            return 0.0
+        
+        with self.params_lock:
+            current_playback_speed = self.playback_speed
+            audio_generated = self.total_audio_generated
+        
+        # Calculate how much wall-clock time has passed since stream started
+        wall_time_elapsed = time.time() - self.stream_start_time
+        
+        # Calculate how much playback time the generated audio represents
+        playback_time = audio_generated / current_playback_speed
+        
+        # How far ahead are we?
+        return playback_time - wall_time_elapsed
+    
     def audio_generation_loop(self):
-        """Continuous audio generation loop with memory-efficient handling."""
+        """Continuous audio generation loop locked to real-time."""
         print("Starting audio generation loop...")
         consecutive_failures = 0
         max_consecutive_failures = 3
         
+        # Generation loop doesn't initialize timing - that's done when stream starts
+        
         while self.is_generating:
             try:
+                # Check how far ahead of real-time we are
+                seconds_ahead = self.get_seconds_ahead_of_realtime()
+                
+                # Pause generation if we're too far ahead of real-time
+                if seconds_ahead > self.max_ahead_seconds:
+                    self.performance_stats["realtime_limited_pauses"] += 1
+                    time.sleep(0.1)  # Wait 100ms before checking again
+                    continue
+                
                 # Check queue state
                 queue_size = self.audio_queue.qsize()
                 
@@ -289,6 +332,9 @@ class MagentaRTGenerator:
                     
                     try:
                         self.audio_queue.put(chunk_int16, timeout=0.01)
+                        # Update total audio generated
+                        with self.params_lock:
+                            self.total_audio_generated += self.chunk_duration
                     except queue.Full:
                         self.performance_stats["dropped_chunks"] += 1
                         print("Dropped chunk due to full queue")
@@ -336,6 +382,10 @@ class MagentaRTGenerator:
                 break
         # Clear embedding cache
         self._embedding_cache.clear()
+        # Reset generation timing
+        with self.params_lock:
+            self.stream_start_time = None
+            self.total_audio_generated = 0.0
 
 
 # FastAPI Application
@@ -502,6 +552,33 @@ async def set_mp3_bitrate(request: Request):
     }
 
 
+@app.post("/api/max_ahead_seconds")
+async def set_max_ahead_seconds(request: Request):
+    """Set the maximum seconds ahead of real-time that generation can run."""
+    if generator is None:
+        raise fastapi.HTTPException(status_code=503, detail="Generator not initialized")
+    
+    data = await request.json()
+    seconds = data.get('seconds')
+    
+    if seconds is None:
+        raise fastapi.HTTPException(status_code=400, detail="Must provide 'seconds' parameter")
+    
+    if not isinstance(seconds, (int, float)) or seconds < 1 or seconds > 30:
+        raise fastapi.HTTPException(
+            status_code=400, 
+            detail="Seconds must be a number between 1 and 30"
+        )
+    
+    with generator.params_lock:
+        generator.max_ahead_seconds = float(seconds)
+    
+    return {
+        'status': 'success',
+        'max_ahead_seconds': generator.max_ahead_seconds
+    }
+
+
 @app.get("/api/status")
 async def get_status():
     """Get current generator status including performance metrics."""
@@ -522,6 +599,10 @@ async def get_status():
         'playback_speed': generator.playback_speed,
         'crossfade_chunks': generator.crossfade_chunks,
         'mp3_bitrate': generator.mp3_bitrate,
+        'max_ahead_seconds': generator.max_ahead_seconds,
+        'current_ahead_seconds': generator.get_seconds_ahead_of_realtime(),
+        'total_audio_generated': generator.total_audio_generated,
+        'stream_start_time': generator.stream_start_time,
         'performance': generator.performance_stats
     }
 
@@ -550,6 +631,11 @@ async def generate_mp3_stream():
     """Generate MP3 audio stream from audio chunks."""
     base_sample_rate = 48000
     channels = 2
+    
+    # Initialize stream timing when first client connects
+    if generator.stream_start_time is None:
+        generator.stream_start_time = time.time()
+        print(f"Stream started at {generator.stream_start_time}")
     
     while True:
         try:
@@ -679,6 +765,7 @@ curl -X POST http://localhost:8000/api/prompts \\
         <li><code>POST /api/playback_speed</code> - Set playback speed (0.8 = 20% slower)</li>
         <li><code>POST /api/crossfade</code> - Set crossfade length (1-5 chunks)</li>
         <li><code>POST /api/mp3_bitrate</code> - Set MP3 encoding bitrate</li>
+        <li><code>POST /api/max_ahead_seconds</code> - Set max seconds ahead of real-time (1-30)</li>
         <li><code>POST /api/reset</code> - Reset generation state</li>
         <li><code>GET /api/status</code> - Get current status and performance metrics</li>
         <li><code>POST /api/queue/clear</code> - Clear audio queue</li>
@@ -710,6 +797,14 @@ curl -X POST http://localhost:8000/api/prompts \\
         <li><code>256k</code> - High quality</li>
         <li><code>320k</code> - Maximum quality (default)</li>
     </ul>
+    <h3>Real-time Control:</h3>
+    <p>Limit how far ahead of real-time generation can run:</p>
+    <ul>
+        <li><code>5</code> seconds - Default, good balance</li>
+        <li><code>2-3</code> seconds - Very responsive to prompt changes</li>
+        <li><code>10-30</code> seconds - More generation headroom</li>
+    </ul>
+    <p><em>Generation is locked to real-time and pauses when too far ahead.</em></p>
     <p><em>Note: Audio is automatically normalized, DC offset removed, and tapered to prevent clipping and pops.</em></p>
     """)
 
