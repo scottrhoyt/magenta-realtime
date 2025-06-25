@@ -520,9 +520,9 @@ async def generate_mp3_stream():
                 channels=channels
             )
             
-            # Convert to MP3
+            # Convert to MP3 with high quality
             mp3_buffer = io.BytesIO()
-            audio_segment.export(mp3_buffer, format="mp3", bitrate="128k")
+            audio_segment.export(mp3_buffer, format="mp3", bitrate="320k")
             mp3_data = mp3_buffer.getvalue()
             
             yield mp3_data
