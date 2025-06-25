@@ -73,8 +73,10 @@ class MagentaRTGenerator:
         self.crossfade_chunks = 1  # Default to 1 chunk crossfade
         self.fade = AudioFade(chunk_size=1920, num_chunks=self.crossfade_chunks, stereo=True)
         # Update chunk duration based on crossfade
-        # Each generate_chunk() produces 2 seconds, minus the crossfade portion that gets trimmed
-        self.chunk_duration = 2.0 - (self.fade.fade_size / 48000)
+        # Will be calculated dynamically based on actual generated chunk size
+        # For now, use expected value: (97920 - fade_size) / 48000
+        self.expected_chunk_samples = 97920  # Empirically measured
+        self.chunk_duration = (self.expected_chunk_samples - self.fade.fade_size) / 48000
         self.state = None
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         
@@ -102,8 +104,9 @@ class MagentaRTGenerator:
         # Track generation timing relative to real-time
         self.stream_start_time = None  # When the stream actually started (first client)
         self.total_audio_generated = 0.0  # Total seconds of audio generated
-        # Each generate_chunk() produces 2 seconds, minus the crossfade portion that gets trimmed
-        self.chunk_duration = 2.0 - (self.fade.fade_size / 48000)
+        # Will be calculated dynamically based on actual generated chunk size
+        self.expected_chunk_samples = 97920  # Empirically measured
+        self.chunk_duration = (self.expected_chunk_samples - self.fade.fade_size) / 48000
         
         # Performance monitoring
         self.chunk_generation_times = []
@@ -164,8 +167,8 @@ class MagentaRTGenerator:
                 # Recreate fade with new settings
                 self.fade = AudioFade(chunk_size=1920, num_chunks=self.crossfade_chunks, stereo=True)
                 # Update chunk duration
-                # Each generate_chunk() produces 2 seconds, minus the crossfade portion that gets trimmed
-                self.chunk_duration = 2.0 - (self.fade.fade_size / 48000)
+                # Recalculate based on expected chunk size and new fade size
+                self.chunk_duration = (self.expected_chunk_samples - self.fade.fade_size) / 48000
     
     def get_style_embedding(self, force_wait: bool = False) -> np.ndarray:
         """Generate weighted style embedding from current prompts."""
@@ -218,6 +221,24 @@ class MagentaRTGenerator:
             
             # Apply crossfade
             faded_chunk = self.fade(chunk.samples)
+            
+            # Calculate actual audio duration from the generated chunk
+            actual_chunk_samples = chunk.samples.shape[0]
+            actual_audio_duration = actual_chunk_samples / 48000
+            actual_faded_duration = faded_chunk.shape[0] / 48000
+            
+            # Update our expected chunk samples if it differs (on first chunk)
+            if self.performance_stats["total_chunks_generated"] == 0 and actual_chunk_samples != self.expected_chunk_samples:
+                print(f"INFO: Updating expected chunk samples from {self.expected_chunk_samples} to {actual_chunk_samples}")
+                self.expected_chunk_samples = actual_chunk_samples
+                with self.params_lock:
+                    self.chunk_duration = (self.expected_chunk_samples - self.fade.fade_size) / 48000
+            
+            # Debug: Check if our assumptions are correct (print occasionally)
+            if self.performance_stats["total_chunks_generated"] % 100 == 0:
+                print(f"DEBUG: Generated chunk shape: {chunk.samples.shape}, duration: {actual_audio_duration:.3f}s")
+                print(f"DEBUG: Faded chunk shape: {faded_chunk.shape}, duration: {actual_faded_duration:.3f}s")
+                print(f"DEBUG: Expected chunk_duration: {self.chunk_duration:.3f}s, actual: {actual_faded_duration:.3f}s")
             
             # Check for potential clipping before normalization
             if np.abs(faded_chunk).max() > 0.95:
@@ -284,11 +305,24 @@ class MagentaRTGenerator:
         
         while self.is_generating:
             try:
+                # Ensure stream timing is initialized (fallback if no client connected yet)
+                if self.stream_start_time is None:
+                    self.stream_start_time = time.time()
+                    print(f"Stream timing initialized at generation start: {self.stream_start_time}")
+                
                 # Check how far ahead of real-time we are
                 seconds_ahead = self.get_seconds_ahead_of_realtime()
                 
+                # Debug output every 50 chunks
+                if self.performance_stats["total_chunks_generated"] % 50 == 0:
+                    print(f"DEBUG: seconds_ahead={seconds_ahead:.2f}, max_ahead={self.max_ahead_seconds}")
+                    if self.stream_start_time:
+                        wall_elapsed = time.time() - self.stream_start_time
+                        print(f"DEBUG: wall_elapsed={wall_elapsed:.2f}s, total_audio={self.total_audio_generated:.2f}s")
+                
                 # Pause generation if we're too far ahead of real-time
                 if seconds_ahead > self.max_ahead_seconds:
+                    print(f"PAUSING: {seconds_ahead:.2f}s > {self.max_ahead_seconds}s")
                     self.performance_stats["realtime_limited_pauses"] += 1
                     time.sleep(0.1)  # Wait 100ms before checking again
                     continue
@@ -332,9 +366,11 @@ class MagentaRTGenerator:
                     
                     try:
                         self.audio_queue.put(chunk_int16, timeout=0.01)
-                        # Update total audio generated
+                        # Update total audio generated using actual measured duration
+                        # Calculate actual duration from the audio data
+                        measured_duration = chunk.shape[0] / 48000
                         with self.params_lock:
-                            self.total_audio_generated += self.chunk_duration
+                            self.total_audio_generated += measured_duration
                     except queue.Full:
                         self.performance_stats["dropped_chunks"] += 1
                         print("Dropped chunk due to full queue")
