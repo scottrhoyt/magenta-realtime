@@ -78,6 +78,7 @@ class MagentaRTGenerator:
             "topk": 40,
             "guidance_weight": 5.0
         }
+        self.playback_speed = 1.0  # 1.0 = normal speed, 0.8 = 20% slower
         
         # Thread safety
         self.params_lock = threading.RLock()
@@ -120,13 +121,15 @@ class MagentaRTGenerator:
         return future
     
     def update_params(self, prompts: List[str], weights: List[float], 
-                     sampling_params: Optional[Dict] = None):
+                     sampling_params: Optional[Dict] = None, playback_speed: Optional[float] = None):
         """Update generation parameters thread-safely."""
         with self.params_lock:
             self.current_prompts = prompts.copy()
             self.current_weights = weights.copy()
             if sampling_params:
                 self.sampling_params.update(sampling_params)
+            if playback_speed is not None:
+                self.playback_speed = max(0.1, min(2.0, playback_speed))  # Clamp between 0.1x and 2.0x
     
     def get_style_embedding(self, force_wait: bool = False) -> np.ndarray:
         """Generate weighted style embedding from current prompts."""
@@ -336,6 +339,7 @@ async def update_prompts(request: Request):
     prompts = data.get('prompts', [])
     weights = data.get('weights', [])
     sampling_params = data.get('sampling_params', {})
+    playback_speed = data.get('playback_speed')
     
     if len(prompts) != len(weights):
         raise fastapi.HTTPException(
@@ -343,13 +347,14 @@ async def update_prompts(request: Request):
             detail="Prompts and weights arrays must have same length"
         )
     
-    generator.update_params(prompts, weights, sampling_params)
+    generator.update_params(prompts, weights, sampling_params, playback_speed)
     
     return {
         'status': 'success',
         'prompts': prompts,
         'weights': weights,
-        'sampling_params': generator.sampling_params
+        'sampling_params': generator.sampling_params,
+        'playback_speed': generator.playback_speed
     }
 
 
@@ -361,6 +366,30 @@ async def reset_generation():
     
     generator.reset()
     return {'status': 'reset successful'}
+
+
+@app.post("/api/playback_speed")
+async def set_playback_speed(request: Request):
+    """Set the playback speed (1.0 = normal, 0.8 = 20% slower, 1.2 = 20% faster)."""
+    if generator is None:
+        raise fastapi.HTTPException(status_code=503, detail="Generator not initialized")
+    
+    data = await request.json()
+    speed = data.get('speed')
+    
+    if speed is None:
+        raise fastapi.HTTPException(status_code=400, detail="Must provide 'speed' parameter")
+    
+    if not isinstance(speed, (int, float)) or speed <= 0:
+        raise fastapi.HTTPException(status_code=400, detail="Speed must be a positive number")
+    
+    with generator.params_lock:
+        generator.playback_speed = max(0.1, min(2.0, speed))
+    
+    return {
+        'status': 'success',
+        'playback_speed': generator.playback_speed
+    }
 
 
 @app.get("/api/status")
@@ -376,6 +405,7 @@ async def get_status():
         'current_prompts': generator.current_prompts,
         'current_weights': generator.current_weights,
         'sampling_params': generator.sampling_params,
+        'playback_speed': generator.playback_speed,
         'performance': generator.performance_stats
     }
 
@@ -402,7 +432,7 @@ async def clear_queue():
 
 async def generate_mp3_stream():
     """Generate MP3 audio stream from audio chunks."""
-    sample_rate = 48000
+    base_sample_rate = 48000
     channels = 2
     
     while True:
@@ -412,10 +442,15 @@ async def generate_mp3_stream():
                 None, generator.audio_queue.get, True, 1.0
             )
             
+            # Adjust sample rate based on playback speed
+            # Lower sample rate = slower playback when decoded at standard rate
+            with generator.params_lock:
+                effective_sample_rate = int(base_sample_rate * generator.playback_speed)
+            
             # Convert numpy array to AudioSegment
             audio_segment = AudioSegment(
                 chunk.tobytes(),
-                frame_rate=sample_rate,
+                frame_rate=effective_sample_rate,
                 sample_width=2,  # 16-bit
                 channels=channels
             )
@@ -514,13 +549,21 @@ async def index():
     <ul>
         <li><code>GET /system_config</code> - Get system configuration</li>
         <li><code>POST /embed_style</code> - Embed a style from text or audio</li>
-        <li><code>POST /api/prompts</code> - Update prompts and weights</li>
+        <li><code>POST /api/prompts</code> - Update prompts and weights (supports playback_speed)</li>
+        <li><code>POST /api/playback_speed</code> - Set playback speed (0.8 = 20% slower)</li>
         <li><code>POST /api/reset</code> - Reset generation state</li>
         <li><code>GET /api/status</code> - Get current status and performance metrics</li>
         <li><code>POST /api/queue/clear</code> - Clear audio queue</li>
         <li><code>GET /audio/stream.mp3</code> - Audio stream (MP3)</li>
         <li><code>POST /audio/stop</code> - Stop generation</li>
         <li><code>POST /generate_chunk</code> - Generate single chunk (compatibility)</li>
+    </ul>
+    <h2>Playback Speed Control:</h2>
+    <p>Use the playback_speed parameter to compensate for slow generation:</p>
+    <ul>
+        <li><code>1.0</code> - Normal speed</li>
+        <li><code>0.8</code> - 20% slower (recommended for slow generation)</li>
+        <li><code>1.2</code> - 20% faster</li>
     </ul>
     """)
 
