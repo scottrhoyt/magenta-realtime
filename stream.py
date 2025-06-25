@@ -85,6 +85,7 @@ class MagentaRTGenerator:
         }
         self.playback_speed = 1.0  # 1.0 = normal speed, 0.8 = 20% slower
         self.crossfade_chunks = 1  # Number of chunks for crossfade (1-5 recommended)
+        self.mp3_bitrate = "320k"  # Default to high quality
         
         # Thread safety
         self.params_lock = threading.RLock()
@@ -456,6 +457,35 @@ async def set_crossfade(request: Request):
     }
 
 
+@app.post("/api/mp3_bitrate")
+async def set_mp3_bitrate(request: Request):
+    """Set the MP3 encoding bitrate."""
+    if generator is None:
+        raise fastapi.HTTPException(status_code=503, detail="Generator not initialized")
+    
+    data = await request.json()
+    bitrate = data.get('bitrate')
+    
+    if bitrate is None:
+        raise fastapi.HTTPException(status_code=400, detail="Must provide 'bitrate' parameter")
+    
+    # Validate bitrate - accept common MP3 bitrates
+    valid_bitrates = ["96k", "128k", "192k", "256k", "320k"]
+    if bitrate not in valid_bitrates:
+        raise fastapi.HTTPException(
+            status_code=400, 
+            detail=f"Bitrate must be one of: {', '.join(valid_bitrates)}"
+        )
+    
+    with generator.params_lock:
+        generator.mp3_bitrate = bitrate
+    
+    return {
+        'status': 'success',
+        'mp3_bitrate': generator.mp3_bitrate
+    }
+
+
 @app.get("/api/status")
 async def get_status():
     """Get current generator status including performance metrics."""
@@ -471,6 +501,7 @@ async def get_status():
         'sampling_params': generator.sampling_params,
         'playback_speed': generator.playback_speed,
         'crossfade_chunks': generator.crossfade_chunks,
+        'mp3_bitrate': generator.mp3_bitrate,
         'performance': generator.performance_stats
     }
 
@@ -511,6 +542,7 @@ async def generate_mp3_stream():
             # Lower sample rate = slower playback when decoded at standard rate
             with generator.params_lock:
                 effective_sample_rate = int(base_sample_rate * generator.playback_speed)
+                bitrate = generator.mp3_bitrate
             
             # Convert numpy array to AudioSegment
             audio_segment = AudioSegment(
@@ -520,9 +552,9 @@ async def generate_mp3_stream():
                 channels=channels
             )
             
-            # Convert to MP3 with high quality
+            # Convert to MP3 with configurable quality
             mp3_buffer = io.BytesIO()
-            audio_segment.export(mp3_buffer, format="mp3", bitrate="320k")
+            audio_segment.export(mp3_buffer, format="mp3", bitrate=bitrate)
             mp3_data = mp3_buffer.getvalue()
             
             yield mp3_data
@@ -617,6 +649,7 @@ async def index():
         <li><code>POST /api/prompts</code> - Update prompts and weights (supports playback_speed, crossfade_chunks)</li>
         <li><code>POST /api/playback_speed</code> - Set playback speed (0.8 = 20% slower)</li>
         <li><code>POST /api/crossfade</code> - Set crossfade length (1-5 chunks)</li>
+        <li><code>POST /api/mp3_bitrate</code> - Set MP3 encoding bitrate</li>
         <li><code>POST /api/reset</code> - Reset generation state</li>
         <li><code>GET /api/status</code> - Get current status and performance metrics</li>
         <li><code>POST /api/queue/clear</code> - Clear audio queue</li>
@@ -638,6 +671,15 @@ async def index():
         <li><code>1</code> chunk - 40ms crossfade (default)</li>
         <li><code>2</code> chunks - 80ms crossfade (smoother)</li>
         <li><code>3-5</code> chunks - 120-200ms (for problematic audio)</li>
+    </ul>
+    <h3>MP3 Bitrate Control:</h3>
+    <p>Adjust MP3 encoding quality/bandwidth tradeoff:</p>
+    <ul>
+        <li><code>96k</code> - Low quality, minimal bandwidth</li>
+        <li><code>128k</code> - Standard quality</li>
+        <li><code>192k</code> - Good quality</li>
+        <li><code>256k</code> - High quality</li>
+        <li><code>320k</code> - Maximum quality (default)</li>
     </ul>
     <p><em>Note: Audio is automatically normalized, DC offset removed, and tapered to prevent clipping and pops.</em></p>
     """)
