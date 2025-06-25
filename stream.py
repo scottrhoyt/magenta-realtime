@@ -128,13 +128,22 @@ class MagentaRTGenerator:
         self._embedding_cache[style] = future
         return future
     
-    def update_params(self, prompts: List[str], weights: List[float], 
+    def update_params(self, prompts: Optional[Dict[str, float]] = None, 
                      sampling_params: Optional[Dict] = None, playback_speed: Optional[float] = None,
                      crossfade_chunks: Optional[int] = None):
-        """Update generation parameters thread-safely."""
+        """Update generation parameters thread-safely.
+        
+        Args:
+            prompts: Dictionary mapping prompt strings to weights (e.g., {"synthwave": 0.7, "jazz": 0.3})
+            sampling_params: Sampling parameters (temperature, topk, guidance_weight)
+            playback_speed: Playback speed multiplier (0.1 to 2.0)
+            crossfade_chunks: Number of chunks for crossfade (1 to 5)
+        """
         with self.params_lock:
-            self.current_prompts = prompts.copy()
-            self.current_weights = weights.copy()
+            if prompts is not None:
+                # Convert dictionary to lists for internal use
+                self.current_prompts = list(prompts.keys())
+                self.current_weights = list(prompts.values())
             if sampling_params:
                 self.sampling_params.update(sampling_params)
             if playback_speed is not None:
@@ -366,30 +375,37 @@ async def embed_style(request: Request):
 
 @app.post("/api/prompts")
 async def update_prompts(request: Request):
-    """Update the generation prompts and weights."""
+    """Update the generation prompts and weights.
+    
+    Expected format: {"prompts": {"synthwave": 0.7, "jazz": 0.3}}
+    """
     if generator is None:
         raise fastapi.HTTPException(status_code=503, detail="Generator not initialized")
     
     data = await request.json()
     
-    prompts = data.get('prompts', [])
-    weights = data.get('weights', [])
+    prompts = data.get('prompts')
     sampling_params = data.get('sampling_params', {})
     playback_speed = data.get('playback_speed')
     crossfade_chunks = data.get('crossfade_chunks')
     
-    if len(prompts) != len(weights):
+    # Validate prompts format
+    if prompts is not None and not isinstance(prompts, dict):
         raise fastapi.HTTPException(
-            status_code=400, 
-            detail="Prompts and weights arrays must have same length"
+            status_code=400,
+            detail="Prompts must be a dictionary mapping prompt strings to weights"
         )
     
-    generator.update_params(prompts, weights, sampling_params, playback_speed, crossfade_chunks)
+    generator.update_params(prompts, sampling_params, playback_speed, crossfade_chunks)
+    
+    # Return response with current prompts as dictionary
+    prompts_response = {}
+    if generator.current_prompts and generator.current_weights:
+        prompts_response = dict(zip(generator.current_prompts, generator.current_weights))
     
     return {
         'status': 'success',
-        'prompts': prompts,
-        'weights': weights,
+        'prompts': prompts_response,
         'sampling_params': generator.sampling_params,
         'playback_speed': generator.playback_speed,
         'crossfade_chunks': generator.crossfade_chunks
@@ -492,12 +508,16 @@ async def get_status():
     if generator is None:
         raise fastapi.HTTPException(status_code=503, detail="Generator not initialized")
     
+    # Convert prompts and weights to dictionary format
+    prompts_dict = {}
+    if generator.current_prompts and generator.current_weights:
+        prompts_dict = dict(zip(generator.current_prompts, generator.current_weights))
+    
     return {
         'is_generating': generator.is_generating,
         'queue_size': generator.audio_queue.qsize(),
         'queue_max_size': generator.audio_queue.maxsize,
-        'current_prompts': generator.current_prompts,
-        'current_weights': generator.current_weights,
+        'prompts': prompts_dict,
         'sampling_params': generator.sampling_params,
         'playback_speed': generator.playback_speed,
         'crossfade_chunks': generator.crossfade_chunks,
@@ -642,11 +662,20 @@ async def index():
     return fastapi.responses.HTMLResponse("""
     <h1>Magenta RT Audio Streaming Server</h1>
     <p>A high-performance streaming server for real-time music generation</p>
+    
+    <h2>Example Usage:</h2>
+    <pre>
+# Update prompts with weights
+curl -X POST http://localhost:8000/api/prompts \\
+  -H "Content-Type: application/json" \\
+  -d '{"prompts": {"synthwave": 0.7, "jazz": 0.3}}'
+    </pre>
+    
     <h2>Endpoints:</h2>
     <ul>
         <li><code>GET /system_config</code> - Get system configuration</li>
         <li><code>POST /embed_style</code> - Embed a style from text or audio</li>
-        <li><code>POST /api/prompts</code> - Update prompts and weights (supports playback_speed, crossfade_chunks)</li>
+        <li><code>POST /api/prompts</code> - Update prompts (dict format: {"synthwave": 0.7, "jazz": 0.3})</li>
         <li><code>POST /api/playback_speed</code> - Set playback speed (0.8 = 20% slower)</li>
         <li><code>POST /api/crossfade</code> - Set crossfade length (1-5 chunks)</li>
         <li><code>POST /api/mp3_bitrate</code> - Set MP3 encoding bitrate</li>
