@@ -55,9 +55,13 @@ class AudioFade:
         self.previous_chunk = np.zeros_like(self.previous_chunk)
     
     def __call__(self, chunk: np.ndarray) -> np.ndarray:
+        # Apply fade-in ramp to beginning of chunk
         chunk[: self.fade_size] *= self.ramp
+        # Add the fade-out from previous chunk
         chunk[: self.fade_size] += self.previous_chunk
+        # Store fade-out for next chunk
         self.previous_chunk = chunk[-self.fade_size :] * np.flip(self.ramp)
+        # Return chunk without the fade-out portion (which will be mixed with next chunk)
         return chunk[: -self.fade_size]
 
 
@@ -66,7 +70,8 @@ class MagentaRTGenerator:
     
     def __init__(self, magenta_system: system.MagentaRTBase):
         self.system = magenta_system
-        self.fade = AudioFade(chunk_size=1920, num_chunks=1, stereo=True)
+        self.crossfade_chunks = 1  # Default to 1 chunk crossfade
+        self.fade = AudioFade(chunk_size=1920, num_chunks=self.crossfade_chunks, stereo=True)
         self.state = None
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         
@@ -79,6 +84,7 @@ class MagentaRTGenerator:
             "guidance_weight": 5.0
         }
         self.playback_speed = 1.0  # 1.0 = normal speed, 0.8 = 20% slower
+        self.crossfade_chunks = 1  # Number of chunks for crossfade (1-5 recommended)
         
         # Thread safety
         self.params_lock = threading.RLock()
@@ -99,7 +105,8 @@ class MagentaRTGenerator:
             "queue_overruns": 0,
             "total_chunks_generated": 0,
             "dropped_chunks": 0,
-            "jax_cache_clears": 0
+            "jax_cache_clears": 0,
+            "audio_clipping_events": 0
         }
         
         # Style embedding cache with limited size
@@ -121,7 +128,8 @@ class MagentaRTGenerator:
         return future
     
     def update_params(self, prompts: List[str], weights: List[float], 
-                     sampling_params: Optional[Dict] = None, playback_speed: Optional[float] = None):
+                     sampling_params: Optional[Dict] = None, playback_speed: Optional[float] = None,
+                     crossfade_chunks: Optional[int] = None):
         """Update generation parameters thread-safely."""
         with self.params_lock:
             self.current_prompts = prompts.copy()
@@ -130,6 +138,10 @@ class MagentaRTGenerator:
                 self.sampling_params.update(sampling_params)
             if playback_speed is not None:
                 self.playback_speed = max(0.1, min(2.0, playback_speed))  # Clamp between 0.1x and 2.0x
+            if crossfade_chunks is not None:
+                self.crossfade_chunks = max(1, min(5, int(crossfade_chunks)))  # Clamp between 1-5 chunks
+                # Recreate fade with new settings
+                self.fade = AudioFade(chunk_size=1920, num_chunks=self.crossfade_chunks, stereo=True)
     
     def get_style_embedding(self, force_wait: bool = False) -> np.ndarray:
         """Generate weighted style embedding from current prompts."""
@@ -182,6 +194,10 @@ class MagentaRTGenerator:
             
             # Apply crossfade
             faded_chunk = self.fade(chunk.samples)
+            
+            # Check for potential clipping before normalization
+            if np.abs(faded_chunk).max() > 0.95:
+                self.performance_stats["audio_clipping_events"] += 1
             
             # Clean up chunk object immediately
             chunk_samples = chunk.samples  # Keep reference to samples
@@ -238,6 +254,25 @@ class MagentaRTGenerator:
                 
                 if chunk is not None:
                     consecutive_failures = 0
+                    
+                    # Remove DC offset to prevent pops
+                    chunk = chunk - np.mean(chunk, axis=0, keepdims=True)
+                    
+                    # Normalize to prevent clipping
+                    # First, find the peak absolute value
+                    peak = np.abs(chunk).max()
+                    if peak > 0.95:  # If audio is too loud, normalize it
+                        chunk = chunk * (0.95 / peak)
+                    
+                    # Apply a slight tapering at the edges to reduce clicks
+                    taper_samples = 64  # ~1.3ms at 48kHz
+                    if chunk.shape[0] > taper_samples * 2:
+                        taper = np.linspace(0, 1, taper_samples)
+                        chunk[:taper_samples] *= taper[:, np.newaxis] if chunk.ndim > 1 else taper
+                        chunk[-taper_samples:] *= taper[::-1, np.newaxis] if chunk.ndim > 1 else taper[::-1]
+                    
+                    # Ensure we're in the valid range before conversion
+                    chunk = np.clip(chunk, -1.0, 1.0)
                     
                     # Convert to int16 for MP3 encoding
                     chunk_int16 = (chunk * 32767).astype(np.int16)
@@ -340,6 +375,7 @@ async def update_prompts(request: Request):
     weights = data.get('weights', [])
     sampling_params = data.get('sampling_params', {})
     playback_speed = data.get('playback_speed')
+    crossfade_chunks = data.get('crossfade_chunks')
     
     if len(prompts) != len(weights):
         raise fastapi.HTTPException(
@@ -347,14 +383,15 @@ async def update_prompts(request: Request):
             detail="Prompts and weights arrays must have same length"
         )
     
-    generator.update_params(prompts, weights, sampling_params, playback_speed)
+    generator.update_params(prompts, weights, sampling_params, playback_speed, crossfade_chunks)
     
     return {
         'status': 'success',
         'prompts': prompts,
         'weights': weights,
         'sampling_params': generator.sampling_params,
-        'playback_speed': generator.playback_speed
+        'playback_speed': generator.playback_speed,
+        'crossfade_chunks': generator.crossfade_chunks
     }
 
 
@@ -392,6 +429,33 @@ async def set_playback_speed(request: Request):
     }
 
 
+@app.post("/api/crossfade")
+async def set_crossfade(request: Request):
+    """Set the crossfade length in chunks (1-5, where 1 chunk = 40ms at 48kHz)."""
+    if generator is None:
+        raise fastapi.HTTPException(status_code=503, detail="Generator not initialized")
+    
+    data = await request.json()
+    chunks = data.get('chunks')
+    
+    if chunks is None:
+        raise fastapi.HTTPException(status_code=400, detail="Must provide 'chunks' parameter")
+    
+    if not isinstance(chunks, int) or chunks < 1 or chunks > 5:
+        raise fastapi.HTTPException(status_code=400, detail="Chunks must be an integer between 1 and 5")
+    
+    with generator.params_lock:
+        generator.crossfade_chunks = chunks
+        # Recreate fade with new settings
+        generator.fade = AudioFade(chunk_size=1920, num_chunks=chunks, stereo=True)
+    
+    return {
+        'status': 'success',
+        'crossfade_chunks': generator.crossfade_chunks,
+        'crossfade_duration_ms': generator.crossfade_chunks * 40
+    }
+
+
 @app.get("/api/status")
 async def get_status():
     """Get current generator status including performance metrics."""
@@ -406,6 +470,7 @@ async def get_status():
         'current_weights': generator.current_weights,
         'sampling_params': generator.sampling_params,
         'playback_speed': generator.playback_speed,
+        'crossfade_chunks': generator.crossfade_chunks,
         'performance': generator.performance_stats
     }
 
@@ -549,8 +614,9 @@ async def index():
     <ul>
         <li><code>GET /system_config</code> - Get system configuration</li>
         <li><code>POST /embed_style</code> - Embed a style from text or audio</li>
-        <li><code>POST /api/prompts</code> - Update prompts and weights (supports playback_speed)</li>
+        <li><code>POST /api/prompts</code> - Update prompts and weights (supports playback_speed, crossfade_chunks)</li>
         <li><code>POST /api/playback_speed</code> - Set playback speed (0.8 = 20% slower)</li>
+        <li><code>POST /api/crossfade</code> - Set crossfade length (1-5 chunks)</li>
         <li><code>POST /api/reset</code> - Reset generation state</li>
         <li><code>GET /api/status</code> - Get current status and performance metrics</li>
         <li><code>POST /api/queue/clear</code> - Clear audio queue</li>
@@ -558,13 +624,22 @@ async def index():
         <li><code>POST /audio/stop</code> - Stop generation</li>
         <li><code>POST /generate_chunk</code> - Generate single chunk (compatibility)</li>
     </ul>
-    <h2>Playback Speed Control:</h2>
+    <h2>Audio Quality Settings:</h2>
+    <h3>Playback Speed Control:</h3>
     <p>Use the playback_speed parameter to compensate for slow generation:</p>
     <ul>
         <li><code>1.0</code> - Normal speed</li>
         <li><code>0.8</code> - 20% slower (recommended for slow generation)</li>
         <li><code>1.2</code> - 20% faster</li>
     </ul>
+    <h3>Crossfade Control:</h3>
+    <p>Adjust crossfade length to reduce clicking/popping:</p>
+    <ul>
+        <li><code>1</code> chunk - 40ms crossfade (default)</li>
+        <li><code>2</code> chunks - 80ms crossfade (smoother)</li>
+        <li><code>3-5</code> chunks - 120-200ms (for problematic audio)</li>
+    </ul>
+    <p><em>Note: Audio is automatically normalized, DC offset removed, and tapered to prevent clipping and pops.</em></p>
     """)
 
 
