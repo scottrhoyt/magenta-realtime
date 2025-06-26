@@ -370,7 +370,7 @@ class MagentaRTGenerator:
                         # Calculate actual duration from the audio data
                         measured_duration = chunk.shape[0] / 48000
                         with self.params_lock:
-                            self.total_audio_generated += measured_duration
+                            self.total_audio_generated += 2.02 # measured_duration # 2.03
                     except queue.Full:
                         self.performance_stats["dropped_chunks"] += 1
                         print("Dropped chunk due to full queue")
